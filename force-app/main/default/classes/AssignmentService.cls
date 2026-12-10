@@ -398,6 +398,10 @@ public class AssignmentService {
                     URL.getOrgDomainUrl().toExternalForm() + '/' + caseId
                 );
                 email.setSaveAsActivity(false);
+                PortalEmailSender.setOrgWideEmailAddressId(
+                    email,
+                    PortalEmailSender.getRequiredOrgWideEmailAddressId()
+                );
                 Messaging.SendEmailResult[] results = Messaging.sendEmail(
                     new List<Messaging.SingleEmailMessage>{ email },
                     false
@@ -449,6 +453,9 @@ public class AssignmentService {
             Id userId = UserInfo.getUserId();
             User currentUser = [SELECT ContactId FROM User WHERE Id = :userId LIMIT 1];
             Id contactId = currentUser.ContactId;
+            if (contactId == null) {
+                throw new AuraHandledException('Your user is not linked to a Contact.');
+            }
 
             List<Assignment_Eligibility__c> eligibilityRecords = [
                 SELECT Id, Current_Attempt_Number__c, Eligibility_Status__c,
@@ -456,6 +463,7 @@ public class AssignmentService {
                        Assignment__r.Name, Assignment__r.Category__c, Assignment__r.Sequence__c
                 FROM Assignment_Eligibility__c
                 WHERE Assignment__c = :assignmentId
+                AND Contact__c = :contactId
                 AND Eligibility_Status__c = 'Eligible'
                 LIMIT 1
             ];

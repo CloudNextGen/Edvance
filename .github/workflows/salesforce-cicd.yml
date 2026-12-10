@@ -1,18 +1,91 @@
 name: Salesforce Universal CI/CD Pipeline
+
 on:
   pull_request:
     branches: [main]
   push:
-    branches: [ main]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: salesforce-${{ github.base_ref || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   pipeline:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      EVENT: ${{ github.event_name }}
+      BRANCH: ${{ github.base_ref || github.ref_name }}
+      BEFORE: ${{ github.event.before }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout with full history
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-      - run: npm install --global @salesforce/cli
-      - run: echo y | sf plugins install sfdx-git-delta
+
+      - name: Install Salesforce CLI and delta plugin
+        run: |
+          npm install --global @salesforce/cli
+          echo y | sf plugins install sfdx-git-delta
+          sf --version
+
+      - name: Pick target org and test level
+        id: target
+        run: |
+          case "$BRANCH" in
+            main) ORG=PROD; LEVEL=RunLocalTests ;;
+            *) echo "Unsupported branch: $BRANCH"; exit 1 ;;
+          esac
+          echo "org=$ORG" >> "$GITHUB_OUTPUT"
+          echo "level=$LEVEL" >> "$GITHUB_OUTPUT"
+
+      - name: Log in with JWT
+        env:
+          SF_USER: ${{ secrets[format('SF_{0}_USERNAME', steps.target.outputs.org)] }}
+          SF_CLIENT_ID: ${{ secrets[format('SF_{0}_CLIENT_ID', steps.target.outputs.org)] }}
+          SF_JWT_KEY: ${{ secrets[format('SF_{0}_JWT_KEY', steps.target.outputs.org)] }}
+          SF_URL: ${{ vars[format('SF_{0}_INSTANCE_URL', steps.target.outputs.org)] }}
+        run: |
+          echo "$SF_JWT_KEY" > "$RUNNER_TEMP/server.key"
+          chmod 600 "$RUNNER_TEMP/server.key"
+          sf org login jwt --username "$SF_USER" --client-id "$SF_CLIENT_ID" \
+            --jwt-key-file "$RUNNER_TEMP/server.key" --instance-url "$SF_URL" \
+            --alias target-org --set-default
+          rm -f "$RUNNER_TEMP/server.key"
+
+      - name: Build delta (what changed)
+        id: delta
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then FROM="origin/$BRANCH"; else FROM="$BEFORE"; fi
+          if [ -z "$FROM" ] || [ "$FROM" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "$FROM^{commit}" 2>/dev/null; then FROM="HEAD~1"; fi
+          echo "Comparing $FROM -> HEAD"
+          mkdir -p changed-sources
+          sf sgd source delta -f "$FROM" -t HEAD -o changed-sources -s force-app
+          if grep -q "<types>" changed-sources/package/package.xml 2>/dev/null; then
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "No Salesforce metadata changed. Nothing to deploy."
+          fi
+
+      - name: Validate on pull request, deploy on merge
+        if: steps.delta.outputs.has_changes == 'true'
+        env:
+          LEVEL: ${{ steps.target.outputs.level }}
+        run: |
+          ARGS=(--manifest changed-sources/package/package.xml --target-org target-org \
+                --test-level "$LEVEL" --wait 60)
+          DESTR=changed-sources/destructiveChanges/destructiveChanges.xml
+          if grep -q "<types>" "$DESTR" 2>/dev/null; then
+            ARGS+=(--post-destructive-changes "$DESTR")
+          fi
+          if [ "$EVENT" = "pull_request" ]; then
+            sf project deploy start "${ARGS[@]}" --dry-run
+          else
+            sf project deploy start "${ARGS[@]}"
+          fi
